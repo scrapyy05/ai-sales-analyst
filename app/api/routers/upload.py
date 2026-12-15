@@ -26,6 +26,14 @@ def _reset_table_data_and_ids(db: Session):
         except Exception:
             pass
 
+def _decode_csv_contents(contents: bytes) -> str:
+    """Decode raw CSV bytes trying UTF-8 (with BOM support) first, then Latin-1 fallback."""
+    try:
+        return contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return contents.decode("latin-1")
+
+
 @router.post("/csv")
 async def upload_csv(
     file: UploadFile = File(...),
@@ -34,15 +42,16 @@ async def upload_csv(
     current_user: User = Depends(get_current_user) # Only logged in users can upload data
 ):
     # 1. Validate file extension
-    if not file.filename.endswith('.csv'):
+    if not file.filename or not file.filename.lower().endswith('.csv'):
         raise HTTPException(status_code=400, detail="Only CSV files are allowed")
     
     # 2. Read the file into memory
     contents = await file.read()
     
-    # 3. Parse with Pandas
+    # 3. Parse with Pandas (supports UTF-8/BOM and Latin-1 encoded Excel CSVs)
     try:
-        df = pd.read_csv(StringIO(contents.decode('utf-8')))
+        decoded_csv = _decode_csv_contents(contents)
+        df = pd.read_csv(StringIO(decoded_csv))
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Error reading CSV: {str(e)}")
 
@@ -60,47 +69,84 @@ async def upload_csv(
             db.rollback()
             raise HTTPException(status_code=500, detail=f"Failed to overwrite existing sales: {str(e)}")
 
-    records_inserted = 0
-    
-    # 5. Process row by row
-    for _, row in df.iterrows():
-        # -- Check if Customer exists, if not create --
-        customer = db.query(Customer).filter(Customer.email == row['customer_email']).first()
-        if not customer:
-            customer = Customer(name=row['customer_name'], email=row['customer_email'])
-            db.add(customer)
-            db.commit()
-            db.refresh(customer)
-            
-        # -- Check if Product exists, if not create --
-        product = db.query(Product).filter(Product.name == row['product_name']).first()
-        if not product:
-            product = Product(
-                name=row['product_name'], 
-                price=row['price'],
-                category=row.get('category', 'General')
-            )
-            db.add(product)
-            db.commit()
-            db.refresh(product)
-            
-        # -- Log the Sale --
-        total_amount = float(row['price']) * int(row['quantity'])
-        sale = Sale(
-            user_id=current_user.id, # Logged against the user who uploaded the file!
-            customer_id=customer.id,
-            product_id=product.id,
-            quantity=int(row['quantity']),
-            total_amount=total_amount
-        )
-        db.add(sale)
-        records_inserted += 1
+    if df.empty:
+        return {"message": "Data successfully ingested", "records_inserted": 0, "overwritten": overwrite}
 
-    # Commit all the sales at once at the very end
-    db.commit()
+    if df[list(required_cols)].isna().any().any():
+        raise HTTPException(status_code=400, detail="CSV contains empty values in required columns")
+
+    # 5. Pre-fetch existing customers & products in 2 batch queries to avoid N+1 DB calls
+    unique_emails = df['customer_email'].dropna().astype(str).unique().tolist()
+    unique_products = df['product_name'].dropna().astype(str).unique().tolist()
+
+    existing_customers = db.query(Customer).filter(Customer.email.in_(unique_emails)).all() if unique_emails else []
+    customer_map = {c.email: c for c in existing_customers}
+
+    existing_products = db.query(Product).filter(Product.name.in_(unique_products)).all() if unique_products else []
+    product_map = {p.name: p for p in existing_products}
+
+    new_customers = []
+    new_products = []
+    rows_data = df.to_dict(orient="records")
+
+    try:
+        # Prepare any missing Customers and Products in memory first
+        for row in rows_data:
+            email = str(row['customer_email'])
+            if email not in customer_map:
+                customer = Customer(name=str(row['customer_name']), email=email)
+                customer_map[email] = customer
+                new_customers.append(customer)
+
+            product_name = str(row['product_name'])
+            if product_name not in product_map:
+                raw_category = row.get('category')
+                category = str(raw_category) if pd.notna(raw_category) else 'General'
+                product = Product(
+                    name=product_name,
+                    price=float(row['price']),
+                    category=category
+                )
+                product_map[product_name] = product
+                new_products.append(product)
+
+        # Flush once to assign database primary key IDs without committing per row
+        if new_customers:
+            db.add_all(new_customers)
+        if new_products:
+            db.add_all(new_products)
+        if new_customers or new_products:
+            db.flush()
+
+        # -- Log all Sales in a single batch --
+        sales_to_insert = []
+        for row in rows_data:
+            customer = customer_map[str(row['customer_email'])]
+            product = product_map[str(row['product_name'])]
+            price = float(row['price'])
+            quantity = int(row['quantity'])
+            total_amount = price * quantity
+
+            sales_to_insert.append(
+                Sale(
+                    user_id=current_user.id, # Logged against the user who uploaded the file!
+                    customer_id=customer.id,
+                    product_id=product.id,
+                    quantity=quantity,
+                    total_amount=total_amount
+                )
+            )
+
+        db.add_all(sales_to_insert)
+        # Commit all customers, products, and sales atomically at the very end
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Failed to ingest CSV rows: {str(e)}")
+
     query_cache.clear() # ⚡ Wipes Redis cache clean because new CSV data arrived!
     
-    return {"message": "Data successfully ingested", "records_inserted": records_inserted, "overwritten": overwrite}
+    return {"message": "Data successfully ingested", "records_inserted": len(sales_to_insert), "overwritten": overwrite}
 
 @router.delete("/clear")
 def clear_all_data(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
